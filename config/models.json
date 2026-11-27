@@ -1,5 +1,5 @@
 {
-  "comment": "权重清单。dest 是 /models 下的相对路径；path 找不到时会按文件名在仓库里搜。optional=true 的默认不下载，MOSS_OPTIONAL_MODELS=1 才下。",
+  "comment": "权重清单（纯文生图）。dest 是 /models 下的相对路径。已去掉两个改图 LoRA，加上 8 步 DMD 加速。",
   "files": [
     {
       "dest": "diffusion_models/moss_image_sft_int8_convrot.safetensors",
@@ -23,27 +23,12 @@
       "required": true
     },
     {
-      "dest": "loras/moss_image_edit_lora_bf16.safetensors",
-      "repo": "PedroMarinhoDev/Moss-Image-Edit-ComfyUI",
-      "path": "moss_image_edit_lora_bf16.safetensors",
-      "size_gb": 0.3,
-      "required": true
-    },
-    {
-      "dest": "loras/moss_image_edit_hq_armV5.safetensors",
-      "repo": "akhaliq/MOSS-Image-Edit-HQ",
-      "path": "weights/armV5/armV5.safetensors",
-      "size_gb": 0.5,
-      "required": false
-    },
-    {
       "dest": "loras/moss_8step_dmd.safetensors",
       "repo": "lodestones/MOSS-Image-SFT-8-steps-dmd",
-      "path": "moss_8step_dmd.safetensors",
+      "path": "lora.safetensors",
       "size_gb": 1.2,
-      "required": false,
-      "optional": true,
-      "note": "8 步 DMD，只在 MOSS_OPTIONAL_MODELS=1 时下载；四档步数都 ≥20，用不到"
+      "required": true,
+      "note": "8 步 DMD 加速 LoRA（rank 128）。low 档用；30 步档不加载，不影响画质"
     }
   ]
 }

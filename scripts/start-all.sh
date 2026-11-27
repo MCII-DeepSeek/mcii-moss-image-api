@@ -38,9 +38,32 @@ else
 fi
 
 log "启动 ComfyUI :${COMFY_PORT}"
+# 绝不能用 --highvram：它把权重永久钉在显存里，24G 卡会吃到 23.6G，
+# 采样时连几十 MB 都分配不出来，小尺寸也 OOM（实测连 560x560 都失败）。
+# 保持默认（用完卸载到内存）+ 预留 4G 余量，给采样峰值留出空间。
+VRAM_HEADROOM="${MOSS_VRAM_HEADROOM:-4}"
+
+# --disable-dynamic-vram 是必须的：默认会启用 comfy_aimdo 的 VBAR，
+# 它按「模型大小 ×10」预留虚拟地址（TE 9.75G → 97.5G），
+# 而 Vast 部分容器把 ulimit -v 锁在 25G，直接 VBAR allocation failed。
+EXTRA_ARGS="--disable-dynamic-vram"
+
+# ulimit -v 小于权重总量时，safetensors 的 mmap 会报
+# "unable to mmap N bytes: Cannot allocate memory (12)"，此时退到普通读取。
+VM_LIMIT_KB=$(ulimit -v)
+if [ "$VM_LIMIT_KB" != "unlimited" ]; then
+  # 文本编码器 9.75G + DiT 5.4G + Python/CUDA 开销，保守按 24G 判
+  if [ "$VM_LIMIT_KB" -lt 25165824 ]; then
+    log "检测到 ulimit -v=${VM_LIMIT_KB}KB（<24G），启用 --disable-mmap 兜底"
+    EXTRA_ARGS="$EXTRA_ARGS --disable-mmap"
+  fi
+fi
+
 python3 "$COMFY_DIR/main.py" \
   --listen 127.0.0.1 --port "$COMFY_PORT" \
   --disable-auto-launch --preview-method none \
+  --vram-headroom "$VRAM_HEADROOM" \
+  $EXTRA_ARGS \
   >"$LOG_DIR/comfyui.log" 2>&1 &
 COMFY_PID=$!
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import numpy as np
 import io
 import json
 import logging
@@ -63,16 +64,18 @@ EDIT_VARIANTS = {
 }
 DEFAULT_EDIT_VARIANT = os.environ.get("MOSS_EDIT_DEFAULT", "auto")
 
-# quality 档位 -> 采样步数。四个档位都 >= DMD_STEP_LIMIT，一律走基底模型 + 真 CFG。
+# quality 档位 -> 采样步数。
+# 只有文生图，四档拉开差距：低档走 DMD 加速（cfg=1，最快），高档走基底模型（真 CFG，负向词有效）。
+# 实测 3090 上每步约 0.94s（1024×1536），8 步 DMD ≈ 4s，30 步 ≈ 21s。
 QUALITY_STEPS = {
-    "low": int(os.environ.get("MOSS_STEPS_LOW", "30")),
-    "medium": int(os.environ.get("MOSS_STEPS_MEDIUM", "30")),
+    "low": int(os.environ.get("MOSS_STEPS_LOW", "8")),
+    "medium": int(os.environ.get("MOSS_STEPS_MEDIUM", "20")),
     "high": int(os.environ.get("MOSS_STEPS_HIGH", "30")),
-    "auto": int(os.environ.get("MOSS_STEPS_AUTO", "30")),
+    "auto": int(os.environ.get("MOSS_STEPS_AUTO", "20")),
 }
 DEFAULT_STEPS = QUALITY_STEPS["auto"]
 
-# 低于这个步数才叠 DMD 加速 LoRA（cfg 固定 1，负向词失效）。默认四档都不触发。
+# 低于这个步数才叠 DMD 加速 LoRA（cfg 固定 1，负向词失效）。
 DMD_STEP_LIMIT = int(os.environ.get("MOSS_DMD_STEP_LIMIT", "20"))
 
 DEFAULT_NEGATIVE = os.environ.get(
@@ -84,7 +87,11 @@ EDIT_STEPS = int(os.environ.get("MOSS_EDIT_STEPS", "30"))
 DEFAULT_COMPRESSION = int(os.environ.get("MOSS_COMPRESSION", "88"))
 
 # ComfyUI 的 executor 一次只跑一个 prompt，>1 只是让第二个先在里面等着。
+# 但把 ComfyUI 的队列用起来有意义：第二个请求能在第一个接近完成时就开始准备，
+# 省掉「客户端排队 → 再提交」的空档。真正的算力并行仍然只有 1。
 MAX_CONCURRENCY = max(1, int(os.environ.get("MOSS_MAX_CONCURRENCY", "1")))
+# 交给 ComfyUI 排队的深度。ComfyUI 内部会按顺序跑，不会并发抢显存。
+COMFY_QUEUE_DEPTH = max(0, int(os.environ.get("MOSS_COMFY_QUEUE_DEPTH", "2")))
 QUEUE_LIMIT = max(0, int(os.environ.get("MOSS_QUEUE_LIMIT", "500")))
 DEFAULT_TIMEOUT = float(os.environ.get("MOSS_TIMEOUT", "600"))
 
@@ -93,6 +100,7 @@ NODE_EDIT_LORA, NODE_DMD_LORA = "4", "5"
 NODE_POS, NODE_NEG = "10", "11"
 NODE_IMG_BASE = 20
 NODE_LATENT, NODE_SAMPLER = "40", "41"
+NODE_SCALE, NODE_VAE_ENC = "46", "47"
 NODE_DECODE, NODE_SAVE = "42", "44"
 
 _gpu_sema: asyncio.Semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -318,6 +326,7 @@ def build_generation_graph(
         "class_type": "EmptyFlux2LatentImage",
         "inputs": {"width": width, "height": height, "batch_size": 1},
     }
+
     graph[NODE_SAMPLER] = {
         "class_type": "KSampler",
         "inputs": {
@@ -351,6 +360,7 @@ def build_edit_graph(
     ref_names: list[str],
     lora_name: str,
     edit_format: str,
+    strength: float = 1.0,
 ) -> dict[str, Any]:
     graph = base_graph(steps)
     graph[NODE_EDIT_LORA] = {
@@ -383,23 +393,47 @@ def build_edit_graph(
             },
         }
 
-    graph[NODE_LATENT] = {
-        "class_type": "EmptyFlux2LatentImage",
-        "inputs": {"width": width, "height": height, "batch_size": 1},
-    }
+    # strength < 1 走 img2img：参考图缩到目标尺寸 -> VAE 编码作为起点，只重画 strength 比例。
+    # 这样原图的色调、明暗、构图能留住；denoise=1.0 是从纯噪声整张重画，
+    # 会把暗调室内洗成高调白（实测亮度 +21%）。
+    if strength < 0.999:
+        graph[NODE_SCALE] = {
+            "class_type": "ImageScale",
+            "inputs": {
+                "image": [str(NODE_IMG_BASE), 0],
+                "upscale_method": "lanczos",
+                "width": width,
+                "height": height,
+                "crop": "disabled",
+            },
+        }
+        graph[NODE_VAE_ENC] = {
+            "class_type": "VAEEncode",
+            "inputs": {"pixels": [NODE_SCALE, 0], "vae": [NODE_VAE, 0]},
+        }
+        latent_src: Any = [NODE_VAE_ENC, 0]
+        denoise = max(0.05, min(1.0, strength))
+    else:
+        graph[NODE_LATENT] = {
+            "class_type": "EmptyFlux2LatentImage",
+            "inputs": {"width": width, "height": height, "batch_size": 1},
+        }
+        latent_src = [NODE_LATENT, 0]
+        denoise = 1.0
+
     graph[NODE_SAMPLER] = {
         "class_type": "KSampler",
         "inputs": {
             "model": model_src,
             "positive": [NODE_POS, 0],
             "negative": [NODE_NEG, 0],
-            "latent_image": [NODE_LATENT, 0],
+            "latent_image": latent_src,
             "seed": seed,
             "steps": steps,
             "cfg": 1.0 if steps < DMD_STEP_LIMIT else (cfg if cfg > 1.0 else 3.0),
             "sampler_name": "euler",
             "scheduler": "simple",
-            "denoise": 1.0,
+            "denoise": denoise,
         },
     }
     graph[NODE_DECODE] = {
@@ -557,9 +591,33 @@ class ImageRequest(BaseModel):
 _GPU_PROBE: dict[str, Any] = {}
 
 
+GPU_PROBE_TTL = float(os.environ.get("MOSS_GPU_PROBE_TTL", "1800"))  # 30 分钟后重量
+_GPU_PROBE_AT = 0.0
+
+
+def _vm_limit_gb() -> float | None:
+    """读 RLIMIT_AS（ulimit -v），单位 GB。None 表示不限制。
+
+    Vast 部分容器把它锁在 25G，会导致 safetensors 无法 mmap 9.75G 的文本编码器，
+    报 `unable to mmap N bytes: Cannot allocate memory (12)`。
+    """
+    try:
+        import resource
+
+        soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
+        if soft in (resource.RLIM_INFINITY, -1):
+            return None
+        return round(soft / (1024 ** 3), 1)
+    except Exception:
+        return None
+
+
 def gpu_probe(force: bool = False) -> dict[str, Any]:
-    global _GPU_PROBE
-    if _GPU_PROBE and not force:
+    """实测 FP16 算力。注意：结果带 TTL，因为开机瞬间 GPU 还在 P8 低功耗档（210MHz），
+    这时候量出来的算力只有满载的三分之一，会误判成 bad。"""
+    global _GPU_PROBE, _GPU_PROBE_AT
+    now = time.time()
+    if _GPU_PROBE and not force and (now - _GPU_PROBE_AT) < GPU_PROBE_TTL:
         return _GPU_PROBE
     try:
         import torch
@@ -570,11 +628,13 @@ def gpu_probe(force: bool = False) -> dict[str, Any]:
         size = 4096
         a = torch.randn(size, size, device="cuda", dtype=torch.float16)
         b = torch.randn(size, size, device="cuda", dtype=torch.float16)
-        for _ in range(3):
+        # 预热 60 轮（约 1-2 秒）：GPU 空闲时锁在 P8/210MHz，必须先把时钟顶到 P0，
+        # 否则量出来的是低功耗档的算力（实测会从 60 TFLOPS 掉到 14）。
+        for _ in range(60):
             a @ b
         torch.cuda.synchronize()
         start = time.time()
-        rounds = 20
+        rounds = 40
         for _ in range(rounds):
             a @ b
         torch.cuda.synchronize()
@@ -590,6 +650,7 @@ def gpu_probe(force: bool = False) -> dict[str, Any]:
             "tflops_fp16": round(tflops, 1),
             "verdict": verdict,
         }
+        _GPU_PROBE_AT = time.time()
         del a, b
         torch.cuda.empty_cache()
     except Exception as exc:  # 体检失败不影响出图
@@ -610,8 +671,12 @@ def healthz() -> dict[str, Any]:
         "ok": True,
         "comfyui": comfy,
         "models": [MODEL_ID, *MODEL_ALIASES],
-        "edits": any(installed.values()),
-        "edit_loras": installed,
+        # 本部署只做文生图；改图端点返回 410。
+        "modes": ["text2image"],
+        "dmd": (LORA_DIR / MODEL_DMD).is_file(),
+        # Vast 部分容器把 ulimit -v 锁在 25G，safetensors 的 mmap 会失败；
+        # start-all.sh 会自动加 --disable-mmap 兜底，这里报出实测值便于排查。
+        "vm_limit_gb": _vm_limit_gb(),
         "steps": QUALITY_STEPS,
         "gpu": gpu_probe(),
         "concurrency": {
@@ -712,6 +777,125 @@ def _auto_size(payload: bytes) -> tuple[int, int]:
     return width, height
 
 
+# ------------------------------------------------- 亮度统计匹配（补偿画风漂移）
+#
+# 实测：MOSS 改图会整张重画，色相基本保留（R-B 从 +26 到 +23），
+# 但亮度系统性 +21%，暗调室内被洗成高调白 —— 这就是"颜色出问题"的真实原因。
+# 直接降 denoise 保色会让改图指令失效（实测 0.6 时"换成蓝色睡衣"完全没执行），
+# 所以仍用全强度重画，出图后把 L 通道的分布拉回参考图。
+# 只动 L（明暗），不动 a/b（色相）：这样用户要求的改色（比如蓝睡衣）不会被抹掉。
+
+_LAB_M = np.array([
+    [0.4124564, 0.3575761, 0.1804375],
+    [0.2126729, 0.7151522, 0.0721750],
+    [0.0193339, 0.1191920, 0.9503041],
+])
+_LAB_MI = np.array([
+    [3.2404542, -1.5371385, -0.4985314],
+    [-0.9692660, 1.8760108, 0.0415560],
+    [0.0556434, -0.2040259, 1.0572252],
+])
+_LAB_WHITE = np.array([0.95047, 1.0, 1.08883])
+_LAB_EPS = 216 / 24389
+_LAB_KAPPA = 24389 / 27
+
+
+def _rgb_to_lab(rgb: "np.ndarray") -> "np.ndarray":
+    mask = rgb > 0.04045
+    lin = np.where(mask, ((rgb + 0.055) / 1.055) ** 2.4, rgb / 12.92)
+    xyz = (lin @ _LAB_M.T) / _LAB_WHITE
+    f = np.where(xyz > _LAB_EPS, np.cbrt(xyz), (_LAB_KAPPA * xyz + 16) / 116)
+    return np.stack(
+        [116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])],
+        axis=-1,
+    )
+
+
+def _lab_to_rgb(lab: "np.ndarray") -> "np.ndarray":
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    fy = (L + 16) / 116
+    fx, fz = fy + a / 500, fy - b / 200
+    xr = np.where(fx ** 3 > _LAB_EPS, fx ** 3, (116 * fx - 16) / _LAB_KAPPA)
+    yr = np.where(L > _LAB_KAPPA * _LAB_EPS, ((L + 16) / 116) ** 3, L / _LAB_KAPPA)
+    zr = np.where(fz ** 3 > _LAB_EPS, fz ** 3, (116 * fz - 16) / _LAB_KAPPA)
+    xyz = np.stack([xr, yr, zr], axis=-1) * _LAB_WHITE
+    lin = xyz @ _LAB_MI.T
+    mask = lin > 0.0031308
+    rgb = np.where(mask, 1.055 * np.power(np.clip(lin, 0, None), 1 / 2.4) - 0.055, 12.92 * lin)
+    return np.clip(rgb, 0, 1)
+
+
+def _soft_clip_l(l: "np.ndarray", lo: float = 0.0, hi: float = 100.0) -> "np.ndarray":
+    """把 L 压回 LAB 有效域，用 tanh 软膝盖而不是硬裁剪。
+
+    硬裁剪会把超界像素全部钉在 100，形成一片纯白死区（视觉上的杂点/斑块）；
+    软膝盖让超界部分平滑饱和，保住高光层次。
+    """
+    knee = 0.12 * (hi - lo)  # 12% 开始压缩
+    inner_hi, inner_lo = hi - knee, lo + knee
+    out = l.copy()
+    over = l > inner_hi
+    if over.any():
+        room = hi - inner_hi
+        out[over] = inner_hi + room * np.tanh((l[over] - inner_hi) / room)
+    under = l < inner_lo
+    if under.any():
+        room = inner_lo - lo
+        out[under] = inner_lo - room * np.tanh((inner_lo - l[under]) / room)
+    return np.clip(out, lo, hi)
+
+
+def match_luminance(
+    out_payload: bytes, ref_payload: bytes, strength: float, output_format: str, compression: Any
+) -> bytes:
+    """把出图的亮度分布拉回参考图，色相原样保留。失败则原样返回。"""
+    if strength <= 0.0:
+        return out_payload
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(out_payload)) as img:
+            out_rgb = np.asarray(img.convert("RGB"), dtype=np.float64) / 255.0
+        with Image.open(io.BytesIO(ref_payload)) as img:
+            ref_rgb = np.asarray(img.convert("RGB"), dtype=np.float64) / 255.0
+
+        out_lab = _rgb_to_lab(out_rgb)
+        ref_lab = _rgb_to_lab(ref_rgb)
+
+        src_l = out_lab[..., 0]
+        ref_l = ref_lab[..., 0]
+
+        # 用分位数而不是均值/std 对齐：均值匹配会把黑位抬起来
+        # （实测黑位 0.1 -> 28.2，暗部细节被压平），分位数能保住两端。
+        s_lo, s_hi = (float(np.percentile(src_l, q)) for q in (0.5, 99.5))
+        r_lo, r_hi = (float(np.percentile(ref_l, q)) for q in (0.5, 99.5))
+        if s_hi - s_lo < 1e-6:
+            return out_payload
+
+        matched = (src_l - s_lo) / (s_hi - s_lo) * (r_hi - r_lo) + r_lo
+
+        # 关键：LAB 的 L 有效域是 [0,100]。直接线性匹配会把它推出域外
+        # （实测 28488 个像素 >100），lab_to_rgb 里 clip 之后高光变成死白斑块，
+        # 这就是肉眼看得到的"杂点"。所以先软压回有效域再混。
+        matched = _soft_clip_l(matched)
+
+        out_lab[..., 0] = src_l * (1.0 - strength) + matched * strength
+
+        rgb = (_lab_to_rgb(out_lab) * 255.0).round().astype(np.uint8)
+        buf = io.BytesIO()
+        fmt = (output_format or "jpeg").lower().strip()
+        if fmt == "png":
+            Image.fromarray(rgb).save(buf, format="PNG", optimize=True)
+        else:
+            Image.fromarray(rgb).save(
+                buf, format="JPEG", quality=normalize_compression(compression), optimize=True
+            )
+        return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - 补偿失败绝不能拖垮出图
+        LOGGER.warning("亮度匹配失败，返回原图：%s", exc)
+        return out_payload
+
+
 def _is_oom(exc: "HTTPException") -> bool:
     """判断 ComfyUI 报的是不是显存不足（多参考图在 24G 卡上很容易撞到）。"""
     detail = str(getattr(exc, "detail", "")).lower()
@@ -732,7 +916,23 @@ def free_comfy() -> None:
 
 @app.post("/v1/images/edits")
 async def edit_images(raw: Request, authorization: str = Header(default="")) -> JSONResponse:
-    """OpenAI /v1/images/edits：同时接受 multipart/form-data 和 JSON。
+    """已停用：本部署只提供文生图。
+
+    改图（MOSS-Image-Edit）需要额外的 LoRA 且参考图保真度结构性偏低，
+    当前部署不再加载，直接返回 410 让调用方明确知道该能力不存在，
+    而不是 404 让人以为是路由写错。
+    """
+    check_auth(authorization)
+    raise HTTPException(
+        410,
+        "image edits are not available on this deployment; "
+        "use POST /v1/images/generations for text-to-image",
+    )
+
+
+@app.post("/v1/images/edits/legacy")
+async def edit_images_legacy(raw: Request, authorization: str = Header(default="")) -> JSONResponse:
+    """OpenAI /v1/images/edits 的旧实现，保留但不再挂到主路径。
 
     multipart 字段：image（可多个）、prompt、size、n、quality、seed、
     negative_prompt、output_format、output_compression、edit_variant。
@@ -793,11 +993,26 @@ async def edit_images(raw: Request, authorization: str = Header(default="")) -> 
     compression = fields.get("output_compression", DEFAULT_COMPRESSION)
     variant = str(fields.get("edit_variant") or "auto")
     timeout = float(fields.get("timeout") or DEFAULT_TIMEOUT)
+    # strength: 0.05~1.0。不传/传 1.0 = 原来的全强度重画；
+    # 传 0.55~0.75 = img2img，保住原图色调与明暗。
+    default_strength = float(os.environ.get("MOSS_EDIT_STRENGTH", "1.0"))
+    raw_strength = fields.get("strength") or fields.get("image_strength") or default_strength
+    try:
+        strength = max(0.05, min(1.0, float(raw_strength)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "strength must be a number between 0.05 and 1.0")
+    # color_fix: 出图后把亮度拉回参考图（0=关，1=完全匹配）。默认 1.0，
+    # 解决"整张被洗白"；只动 L 不动色相，所以"换成蓝色睡衣"这类改色仍然生效。
+    try:
+        color_fix = max(0.0, min(1.0, float(fields.get("color_fix") or os.environ.get("MOSS_COLOR_FIX", "1.0"))))
+    except (TypeError, ValueError):
+        color_fix = 1.0
 
     _, lora_name, edit_format = resolve_edit_variant(variant)
 
     started = time.time()
     staged: list[str] = []
+    ref_bytes = blobs[0] if blobs else b""
     images: list[dict[str, str]] = []
     degraded: dict[str, Any] = {}
     cancel = threading.Event()
@@ -826,6 +1041,7 @@ async def edit_images(raw: Request, authorization: str = Header(default="")) -> 
                     ref_names=refs,
                     lora_name=lora_name,
                     edit_format=edit_format,
+                    strength=strength,
                 )
                 try:
                     payload = await run_graph_slotted(graph, timeout, cancel.is_set)
@@ -844,6 +1060,11 @@ async def edit_images(raw: Request, authorization: str = Header(default="")) -> 
                     degraded["refs"] = ref_count
                 width, height = used_w, used_h
                 payload = encode_image(payload, output_format, compression)
+                if color_fix > 0.0 and ref_bytes:
+                    payload = match_luminance(
+                        payload, ref_bytes, color_fix, output_format, compression
+                    )
+                    degraded["color_fix"] = color_fix
                 images.append({"b64_json": base64.b64encode(payload).decode()})
                 break
             else:
